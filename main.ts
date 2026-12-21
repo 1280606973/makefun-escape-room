@@ -14,6 +14,7 @@ import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
@@ -24,6 +25,89 @@ mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// The repository carries no binary screenshots, so when none were copied this program
+// draws the four room views itself and encodes them as PNGs (standard library only).
+const shotDir = join(out, 'screenshots');
+const haveShot = readdirSync(shotDir).some((n) => /\.(png|jpe?g)$/i.test(n));
+if (!haveShot) {
+  const W = 640;
+  const H = 360;
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc32 = (buf: Buffer) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([len, body, crc]);
+  };
+  const encodePng = (px: Uint8Array) => {
+    const raw = Buffer.alloc(H * (1 + W * 3));
+    for (let y = 0; y < H; y++) {
+      raw[y * (1 + W * 3)] = 0;
+      raw.set(px.subarray(y * W * 3, (y + 1) * W * 3), y * (1 + W * 3) + 1);
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(W, 0);
+    ihdr.writeUInt32BE(H, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      chunk('IHDR', ihdr),
+      chunk('IDAT', deflateSync(raw)),
+      chunk('IEND', Buffer.alloc(0)),
+    ]);
+  };
+  type RGB = [number, number, number];
+  const drawScene = (accent: RGB, clockHands: boolean, doorOpen: boolean) => {
+    const px = new Uint8Array(W * H * 3);
+    const set = (x: number, y: number, [r, g, b]: RGB) => {
+      if (x < 0 || y < 0 || x >= W || y >= H) return;
+      const i = (y * W + x) * 3;
+      px[i] = r;
+      px[i + 1] = g;
+      px[i + 2] = b;
+    };
+    const rect = (x0: number, y0: number, x1: number, y1: number, c: RGB) => {
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) set(x, y, c);
+    };
+    const disc = (cx: number, cy: number, rad: number, c: RGB) => {
+      for (let y = cy - rad; y < cy + rad; y++)
+        for (let x = cx - rad; x < cx + rad; x++)
+          if ((x - cx) ** 2 + (y - cy) ** 2 <= rad * rad) set(x, y, c);
+    };
+    rect(0, 0, W, H, [27, 36, 54]);
+    rect(0, 300, W, H, [42, 34, 28]);
+    rect(40, 40, 190, 250, [44, 58, 85]);
+    disc(115, 100, 30, [232, 227, 200]);
+    rect(240, 60, 400, 300, [58, 47, 40]);
+    disc(320, 150, 55, [232, 223, 200]);
+    if (clockHands) {
+      rect(317, 105, 323, 150, [40, 40, 40]);
+      rect(320, 147, 355, 153, [40, 40, 40]);
+    }
+    rect(450, 100, 580, 300, doorOpen ? [240, 220, 160] : [36, 48, 74]);
+    rect(475, 160, 555, 220, [21, 28, 44]);
+    for (let i = 0; i < 3; i++) disc(490 + i * 25, 190, 7, accent);
+    disc(140, 285, 22, [90, 90, 100]);
+    return encodePng(px);
+  };
+  writeFileSync(join(shotDir, '1-cover.png'), drawScene([200, 170, 80], true, false));
+  writeFileSync(join(shotDir, '2-keypad.png'), drawScene([80, 200, 120], false, false));
+  writeFileSync(join(shotDir, '3-clock.png'), drawScene([200, 120, 80], true, false));
+  writeFileSync(join(shotDir, '4-escape.png'), drawScene([80, 220, 140], true, true));
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
